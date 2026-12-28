@@ -1,0 +1,8 @@
+[package]
+name = "rv64-emu"
+description = "A minimal RV64IM interpreter (no_std) so a 32-bit zkVM guest can host 64-bit code"
+version = "0.0.1"
+edition = "2021"
+license = "CC0-1.0 OR Unlicense OR WTFPL"
+
+[dependencies]

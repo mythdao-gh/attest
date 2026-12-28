@@ -1,0 +1,13 @@
+# A 32-bit Ziren guest that hosts 64-bit code by emulation: it reads an RV64IM
+# ELF, runs it in `rv64-emu`, and commits (exit code, instruction count).
+[package]
+name = "attest-rv64-guest"
+version = "0.0.1"
+edition = "2021"
+license = "CC0-1.0 OR Unlicense OR WTFPL"
+
+[workspace]
+
+[dependencies]
+rv64-emu = { path = "../rv64-emu" }
+zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren#1e4e4ec775c4f57b74ed7bbb21b3e70f475e0c70", package = "zkm-zkvm" }

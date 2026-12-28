@@ -1,5 +1,5 @@
 [workspace]
-members = ["attest-core"]
+members = ["attest-core", "rv64-emu"]
 exclude = ["attest-ziren-guest", "attest-ziren-host"]
 resolver = "2"
 

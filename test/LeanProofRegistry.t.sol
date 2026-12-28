@@ -5,7 +5,6 @@ import {Test} from "forge-std/Test.sol";
 import {IAttestationVerifier} from "../src/IAttestationVerifier.sol";
 import {AttestationHub} from "../src/AttestationHub.sol";
 import {LeanProofRegistry} from "../src/LeanProofRegistry.sol";
-import {IAttestationVerifier} from "../src/IAttestationVerifier.sol";
 import {MultiBeacon} from "governance/MultiBeacon.sol";
 import {IGovernanceStructure} from "governance/IGovernanceStructure.sol";
 import {OwnedStructure} from "governance/structures/OwnedStructure.sol";

@@ -5,6 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import {IAttestationVerifier} from "../src/IAttestationVerifier.sol";
 import {AttestationHub} from "../src/AttestationHub.sol";
 import {LeanProofRegistry} from "../src/LeanProofRegistry.sol";
+import {EscrowCore} from "escrow/escrow/EscrowCore.sol";
+import {EscrowState} from "escrow/escrow/IEscrow.sol";
 import {MultiBeacon} from "governance/MultiBeacon.sol";
 import {IGovernanceStructure} from "governance/IGovernanceStructure.sol";
 import {OwnedStructure} from "governance/structures/OwnedStructure.sol";
@@ -99,8 +101,9 @@ contract LeanProofRegistryTest is Test {
         LeanProofRegistry.Task memory t = reg.taskOf(TASK);
         assertEq(t.statementDigest, STMT);
         assertEq(t.author, author);
-        assertEq(t.escrow, 1 ether);
-        assertFalse(t.paid);
+        EscrowState memory es = reg.escrowState(TASK);
+        assertEq(es.amount, 1 ether);
+        assertEq(es.status, 1);
         assertEq(reg.taskCount(), 1);
     }
 
@@ -130,7 +133,7 @@ contract LeanProofRegistryTest is Test {
         uint256 before = author.balance;
         reg.claim(TASK, EXPORT);
         assertEq(author.balance, before + 1 ether);
-        assertTrue(reg.taskOf(TASK).paid);
+        assertEq(reg.escrowState(TASK).status, 2);
         assertEq(address(reg).balance, 0);
     }
 
@@ -163,7 +166,7 @@ contract LeanProofRegistryTest is Test {
         _attest();
         registry.set(EXPORT, true);
         reg.claim(TASK, EXPORT);
-        vm.expectRevert(LeanProofRegistry.AlreadySettled.selector);
+        vm.expectRevert(abi.encodeWithSelector(EscrowCore.AlreadySettled.selector, TASK));
         reg.claim(TASK, EXPORT);
     }
 
@@ -178,15 +181,15 @@ contract LeanProofRegistryTest is Test {
         reg.openTask{value: 1 ether}(TASK, STMT, author, uint64(block.timestamp + 10));
         vm.warp(block.timestamp + 11);
         uint256 before = address(this).balance;
-        reg.refund(TASK);
+        reg.refundTask(TASK);
         assertEq(address(this).balance, before + 1 ether);
-        assertTrue(reg.taskOf(TASK).refunded);
+        assertEq(reg.escrowState(TASK).status, 3);
     }
 
     function testRefundRejectedBeforeDeadline() public {
         _open(1 ether);
         vm.expectRevert();
-        reg.refund(TASK);
+        reg.refundTask(TASK);
     }
 
     function testRefundRejectedAfterPaid() public {
@@ -195,8 +198,17 @@ contract LeanProofRegistryTest is Test {
         registry.set(EXPORT, true);
         reg.claim(TASK, EXPORT);
         vm.warp(block.timestamp + 2000);
-        vm.expectRevert(LeanProofRegistry.AlreadySettled.selector);
-        reg.refund(TASK);
+        vm.expectRevert(abi.encodeWithSelector(EscrowCore.AlreadySettled.selector, TASK));
+        reg.refundTask(TASK);
+    }
+
+    // ── the escrow slot is the pinned ERC-7201 namespace ────────────────
+
+    function testEscrowSlotIsErc7201() public pure {
+        bytes32 want = keccak256(
+            abi.encode(uint256(keccak256("mythdao.escrow.attest.leanProofRegistry.v1")) - 1)
+        ) & ~bytes32(uint256(0xff));
+        assertEq(want, 0x10d8a5a76e5afd162a5c0cc6e298d60cfa200810bd3b4ab9b1f738f9b649c800);
     }
 
     // ── views ────────────────────────────────────────────────────────────

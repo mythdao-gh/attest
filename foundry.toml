@@ -1,5 +1,5 @@
 [profile.default]
-remappings = ["governance/=lib/governance/src/"]
+remappings = ["governance/=lib/governance/src/", "escrow/=lib/escrow/src/"]
 
 src = "src"
 out = "out"

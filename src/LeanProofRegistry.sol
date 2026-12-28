@@ -2,6 +2,8 @@
 pragma solidity ^0.8.24;
 
 import {IAttestationVerifier} from "./IAttestationVerifier.sol";
+import {EscrowCore} from "escrow/escrow/EscrowCore.sol";
+import {IEscrow, IEscrowCondition, EscrowTerms, EscrowState} from "escrow/escrow/IEscrow.sol";
 
 /// @title LeanProofRegistry — pay for a Lean proof checked by the canonical kernel.
 ///
@@ -10,26 +12,25 @@ import {IAttestationVerifier} from "./IAttestationVerifier.sol";
 /// is verified through `AttestationHub` (attest), and this contract maps a task's
 /// pinned statement to an escrowed payout.
 ///
-/// The three data classes the contract fixes:
-///   - **pinned** (storage): the statement digest, the deadline, the escrow;
-///   - **generated from code** (never stored): `statementId`, the payout amount,
-///     the availability statement;
-///   - **freeform** (a blob, via PR-1's DataRegistry): the export, the source,
-///     the agent's approach.
+/// ## Escrow (E-3 migration)
+///
+/// The task escrow is the common `EscrowCore` protocol, in this contract's own
+/// ERC-7201 slot (`mythdao.escrow.attest.leanProofRegistry.v1`). `openTask` opens
+/// an escrow (id = the `taskId`), its condition is the attestation check (the hub
+/// attests the statement and the export is available), `claim` settles it, and
+/// `refund` refunds it after the deadline. `taskOf` reads the escrow state, plus
+/// the task's pinned statement.
 ///
 /// A task pays out when:
 ///   1. the hub attests `(programId = checker image, statementDigest)` — the
 ///      kernel accepted the export; and
 ///   2. the export's bytes are available (a DataRegistry record is available).
-contract LeanProofRegistry {
+contract LeanProofRegistry is EscrowCore {
+    /// @notice The task's pinned data (the escrow holds the funds and life-cycle).
     struct Task {
         bytes32 statementDigest; // pinned: what must be proved
-        address author; // who gets paid
-        uint256 escrow; // pinned: the payout
-        uint64 deadline; // pinned: after this, refund the funder
-        address funder; // pinned: who gets the escrow back on a miss
-        bool paid;
-        bool refunded;
+        address author; // who gets paid (the escrow's payee)
+        bool exists;
     }
 
     /// @notice The hub that holds attestations of the checker's verdict.
@@ -50,11 +51,14 @@ contract LeanProofRegistry {
     error EscrowRequired();
     error TaskExists(bytes32 taskId);
     error UnknownTask(bytes32 taskId);
-    error AlreadySettled();
     error NotAttested(bytes32 programId, bytes32 statementDigest);
     error ExportUnavailable(bytes32 commitmentId);
-    error TooEarly(uint64 deadline);
     error NotAuthor();
+
+    /// @dev ERC-7201 namespace fixed by the escrow plan (slot pinned in tests).
+    function _escrowNamespace() internal pure override returns (string memory) {
+        return "mythdao.escrow.attest.leanProofRegistry.v1";
+    }
 
     constructor(address hub_, bytes32 checkerProgramId_, address dataRegistry_) {
         hub = hub_;
@@ -70,58 +74,76 @@ contract LeanProofRegistry {
     {
         if (statementDigest == bytes32(0)) revert EmptyStatement();
         if (msg.value == 0) revert EscrowRequired();
-        if (_tasks[taskId].escrow != 0) revert TaskExists(taskId);
-
-        _tasks[taskId] = Task({
-            statementDigest: statementDigest,
-            author: author,
-            escrow: msg.value,
-            deadline: deadline,
-            funder: msg.sender,
-            paid: false,
-            refunded: false
-        });
+        if (_tasks[taskId].exists) revert TaskExists(taskId);
+        _tasks[taskId] = Task({statementDigest: statementDigest, author: author, exists: true});
         taskCount++;
+        // the escrow: token 0 (native ETH), payee = author, condition = the
+        // attestation check (this contract), partial = false, deadline.
+        _open(
+            taskId,
+            EscrowTerms({
+                token: address(0),
+                payee: author,
+                condition: address(this),
+                deadline: deadline,
+                partialDraw: false,
+                spender: address(0)
+            }),
+            msg.sender,
+            msg.value,
+            hex""
+        );
         emit TaskOpened(taskId, statementDigest, author, msg.value, deadline);
         return taskId;
     }
 
     /// @notice Pay the author once the kernel's verdict is attested and (when a
     ///         registry is configured) the export is available.
+    /// @param exportCommitmentId the export's availability id (0 = skip)
     function claim(bytes32 taskId, bytes32 exportCommitmentId) external {
         Task storage t = _tasks[taskId];
-        if (t.escrow == 0) revert UnknownTask(taskId);
-        if (t.paid || t.refunded) revert AlreadySettled();
-
+        if (!t.exists) revert UnknownTask(taskId);
+        EscrowState memory s = _escrowState(taskId);
+        if (s.status != 1) revert AlreadySettled(taskId);
         if (!_isAttested(t.statementDigest)) revert NotAttested(checkerProgramId, t.statementDigest);
         if (exportCommitmentId != bytes32(0) && dataRegistry != address(0)) {
             if (!_isAvailable(exportCommitmentId)) revert ExportUnavailable(exportCommitmentId);
         }
-
-        t.paid = true;
-        uint256 amount = t.escrow;
-        emit TaskPaid(taskId, t.author, amount);
-        (bool ok,) = t.author.call{value: amount}("");
-        require(ok, "payout failed");
+        // the condition is this contract's attestation check (see isSatisfied)
+        _settle(taskId, abi.encode(exportCommitmentId));
+        emit TaskPaid(taskId, t.author, s.amount);
     }
 
     /// @notice Reclaim the escrow after the deadline if the task was never paid.
-    function refund(bytes32 taskId) external {
+    function refundTask(bytes32 taskId) external {
         Task storage t = _tasks[taskId];
-        if (t.escrow == 0) revert UnknownTask(taskId);
-        if (t.paid || t.refunded) revert AlreadySettled();
-        if (block.timestamp < t.deadline) revert TooEarly(t.deadline);
+        if (!t.exists) revert UnknownTask(taskId);
+        EscrowState memory s = _escrowState(taskId);
+        if (s.status != 1) revert AlreadySettled(taskId);
+        if (block.timestamp < s.terms.deadline) revert TooEarly(s.terms.deadline);
+        _refund(taskId);
+        emit TaskRefunded(taskId, s.payer, s.amount);
+    }
 
-        t.refunded = true;
-        uint256 amount = t.escrow;
-        address to = t.funder;
-        emit TaskRefunded(taskId, to, amount);
-        (bool ok,) = to.call{value: amount}("");
-        require(ok, "refund failed");
+    // ── the condition: the attestation check ───────────────────────────────
+
+    /// @dev The escaped condition (`IEscrowCondition.isSatisfied`) is this contract itself: a task settles to its author
+    ///      when the hub attests the statement and (with a registry) the export
+    ///      is available. `proof` = abi.encode(bytes32 exportCommitmentId).
+    function isSatisfied(bytes32 escrowId, bytes calldata proof) external view returns (bool) {
+        Task storage t = _tasks[escrowId];
+        if (!t.exists) return false;
+        if (!_isAttested(t.statementDigest)) return false;
+        bytes32 exportCommitmentId = proof.length >= 32 ? abi.decode(proof, (bytes32)) : bytes32(0);
+        if (exportCommitmentId != bytes32(0) && dataRegistry != address(0)) {
+            if (!_isAvailable(exportCommitmentId)) return false;
+        }
+        return true;
     }
 
     // ── views ──────────────────────────────────────────────────────────────
 
+    /// @notice The task's pinned data (the escrow state is `_escrowState(taskId)`).
     function taskOf(bytes32 taskId) external view returns (Task memory) {
         return _tasks[taskId];
     }
@@ -145,5 +167,4 @@ contract LeanProofRegistry {
         return abi.decode(ret, (bool));
     }
 
-    receive() external payable {}
 }

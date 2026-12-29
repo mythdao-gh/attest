@@ -34,6 +34,7 @@ contract HubSet {
 }
 import {AttestationGate} from "../src/AttestationGate.sol";
 import {ZirenCompactShrinkAttestationVerifier, IZirenCompactShrinkTerminal} from "../src/ZirenCompactShrinkAttestationVerifier.sol";
+import {CanonicalDeployments} from "../src/CanonicalDeployments.sol";
 import {LeanVmStage3AttestationVerifier, ILeanVmStage3Verifier} from "../src/LeanVmStage3AttestationVerifier.sol";
 
 /// A verifier that accepts exactly one (batchDigest, attestation) pair.
@@ -220,6 +221,8 @@ contract AttestationHubTest is Test {
         bytes32 batchDigest = keccak256("batch");
         bytes memory wire = hex"5a4b45540200";
         bytes32 pvk = bytes32(uint256(0x1234));
+        // the terminal computes sha256(publicValues); the adapter passes the 32
+        // raw bytes of the batch digest as the public values.
         bytes32 outDigest = sha256(abi.encodePacked(batchDigest));
         MockZirenTerminal term = new MockZirenTerminal(pvk, outDigest, keccak256(wire));
         ZirenCompactShrinkAttestationVerifier z =
@@ -227,6 +230,28 @@ contract AttestationHubTest is Test {
         assertTrue(z.verify(batchDigest, wire), "adapter maps digest to sha256(batchDigest)");
         assertFalse(z.verify(keccak256("other"), wire), "digest is bound");
         assertEq(z.programVKey(), pvk);
+    }
+
+    /// A reverting terminal (wrong program key, bad selector, invalid proof) is a
+    /// rejection, not a bubble.
+    function testZirenAdapterTreatsRevertAsNotAttested() public {
+        bytes32 batchDigest = keccak256("batch");
+        MockZirenTerminal term = new MockZirenTerminal(bytes32(0), bytes32(0), keccak256(hex"aa"));
+        term.setRevert(true);
+        ZirenCompactShrinkAttestationVerifier z =
+            new ZirenCompactShrinkAttestationVerifier(term, bytes32(uint256(1)));
+        assertFalse(z.verify(batchDigest, hex"aa"), "revert is a rejection");
+    }
+
+    /// address(0) selects the canonical terminal (the one deployment the link shares).
+    function testZirenAdapterDefaultsToCanonicalTerminal() public {
+        ZirenCompactShrinkAttestationVerifier z =
+            new ZirenCompactShrinkAttestationVerifier(IZirenCompactShrinkTerminal(address(0)), bytes32(uint256(1)));
+        assertEq(
+            address(z.terminal()),
+            CanonicalDeployments.ZIREN_COMPACT_SHRINK_5F6B89A,
+            "zero terminal -> canonical"
+        );
     }
 
     // ---------------------------------------------------------- leanVM adapter
@@ -274,10 +299,14 @@ contract GateConsumer is AttestationGate {
     }
 }
 
+/// Mirrors the generated terminal's `verifyProof(programVKey, publicValues, proofBytes)`:
+/// normalises the public-values bytes to `sha256(publicValues)` and reverts on a
+/// mismatch (as the real terminal does).
 contract MockZirenTerminal is IZirenCompactShrinkTerminal {
     bytes32 public expectedProgramVKey;
     bytes32 public expectedOutputDigest;
     bytes32 public expectedWireHash;
+    bool public reverted;
 
     constructor(bytes32 pvk, bytes32 outDigest, bytes32 wireHash) {
         expectedProgramVKey = pvk;
@@ -285,14 +314,18 @@ contract MockZirenTerminal is IZirenCompactShrinkTerminal {
         expectedWireHash = wireHash;
     }
 
-    function verify(bytes32 programVKey_, bytes calldata wire, bytes32 outputDigest_)
+    function setRevert(bool r) external {
+        reverted = r;
+    }
+
+    function verifyProof(bytes32 programVKey_, bytes calldata publicValues, bytes calldata proofBytes)
         external
         view
-        returns (bool)
     {
-        return programVKey_ == expectedProgramVKey
-            && outputDigest_ == expectedOutputDigest
-            && keccak256(wire) == expectedWireHash;
+        if (reverted) revert("bad proof");
+        require(programVKey_ == expectedProgramVKey, "WrongProgramVKey");
+        require(sha256(publicValues) == expectedOutputDigest, "digest");
+        require(keccak256(proofBytes) == expectedWireHash, "wire");
     }
 }
 

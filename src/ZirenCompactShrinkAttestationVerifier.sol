@@ -2,47 +2,64 @@
 pragma solidity ^0.8.24;
 
 import {IAttestationVerifier} from "./IAttestationVerifier.sol";
+import {CanonicalDeployments} from "./CanonicalDeployments.sol";
 
-/// @notice The Ziren compact-shrink terminal's verify entrypoint as measured
-///         on chain in the K-1 work: `verify(programVKey, wire, outputDigest)`.
+/// @notice The generated Ziren compact-shrink terminal's entrypoint:
+///         `verifyProof(programVKey, publicValues, proofBytes)` (the
+///         `IZKMVerifier` / `IZkVerifier` surface; `proofBytes` is the 4-byte
+///         `VERIFIER_HASH` selector followed by the wire packet, and the public
+///         values digest is `sha256(publicValues)`). It reverts on an invalid
+///         proof.
 interface IZirenCompactShrinkTerminal {
-    function verify(
+    function verifyProof(
         bytes32 programVKey,
-        bytes calldata wire,
-        bytes32 outputDigest
-    ) external view returns (bool);
+        bytes calldata publicValues,
+        bytes calldata proofBytes
+    ) external view;
 }
 
 /// @title ZirenCompactShrinkAttestationVerifier — a hash-based backend for the hub.
 ///
 /// The outer aggregator proof is a Ziren compact shrink (WHIR/Keccak-256,
-/// no pairing, no trusted setup). The aggregator guest commits one 32-byte
-/// value — the `batchDigest` — with `commit_slice`, so Ziren's public-values
-/// digest for the outer proof is `sha256(batchDigest)` (the guest commits raw
-/// bytes, not a bincode-prefixed value; see the guest's `commit_slice`).
+/// no pairing, no trusted setup). The aggregator guest commits one value — the
+/// `batchDigest` — with `commit_slice`, so Ziren's public values are the 32 raw
+/// bytes of the digest and the terminal computes `sha256(publicValues)` itself.
 ///
-/// The adapter maps the hub's `batchDigest` to that public-values digest and
-/// calls the already-measured terminal. `programVKey` is the *aggregator*
-/// guest's verifying key (distinct from any inner program's).
+/// By default the adapter points at the **canonical** terminal
+/// (`CanonicalDeployments.ZIREN_COMPACT_SHRINK_5F6B89A`), the one deployment
+/// every consumer shares (see `mythdao-gh/deploy`'s `canonical.json`). It takes
+/// the terminal address in the constructor only so a test (or a future profile)
+/// can override it. `programVKey` is the *aggregator* guest's verifying key
+/// (distinct from any inner program's, and per-consumer).
 contract ZirenCompactShrinkAttestationVerifier is IAttestationVerifier {
     IZirenCompactShrinkTerminal public immutable terminal;
     /// @notice Verifying key of the aggregator guest ELF.
     bytes32 public immutable programVKey;
 
+    /// @param terminal_ the compact-shrink terminal; pass address(0) for the
+    ///        canonical one (`CanonicalDeployments.ZIREN_COMPACT_SHRINK_5F6B89A`).
+    /// @param programVKey_ the aggregator guest's program key.
     constructor(IZirenCompactShrinkTerminal terminal_, bytes32 programVKey_) {
-        terminal = terminal_;
+        terminal = address(terminal_) == address(0)
+            ? IZirenCompactShrinkTerminal(CanonicalDeployments.ZIREN_COMPACT_SHRINK_5F6B89A)
+            : terminal_;
         programVKey = programVKey_;
     }
 
     /// @inheritdoc IAttestationVerifier
     /// @param batchDigest the hub's set commitment (32 bytes).
-    /// @param attestation the compact-shrink packet (`wire`), including its
-    ///        mode byte and version header.
+    /// @param attestation the compact-shrink packet, including the 4-byte
+    ///        `VERIFIER_HASH` selector and the Ziren packet that follows it.
     function verify(bytes32 batchDigest, bytes calldata attestation) external view returns (bool) {
-        // Ziren's public-values digest is sha256 over the committed buffer.
-        // The aggregator guest commits the 32 raw bytes of the batch digest
-        // with `commit_slice`, so the digest is sha256(batchDigest).
-        bytes32 outputDigest = sha256(abi.encodePacked(batchDigest));
-        return terminal.verify(programVKey, attestation, outputDigest);
+        // The guest commits the 32 raw bytes of the digest; the terminal
+        // computes sha256 of the public values it is handed. Call the terminal's
+        // own `verifyProof`, so no duplicate digest/selector logic lives here.
+        try terminal.verifyProof(programVKey, abi.encodePacked(batchDigest), attestation) {
+            return true;
+        } catch {
+            // a revert (wrong program key, bad selector, invalid proof) is a
+            // rejection, not a bubble: the hub treats false as "not attested".
+            return false;
+        }
     }
 }

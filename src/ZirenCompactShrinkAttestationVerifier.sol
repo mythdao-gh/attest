@@ -38,6 +38,9 @@ contract ZirenCompactShrinkAttestationVerifier is IAttestationVerifier {
 
     /// @param terminal_ the compact-shrink terminal; pass address(0) for the
     ///        canonical one (`CanonicalDeployments.ZIREN_COMPACT_SHRINK_5F6B89A`).
+    ///        Note: that address is **pending** until the 40-tx broadcast lands;
+    ///        while it has no code every `verify` returns false (see below), so
+    ///        "attestation fails" during the wait is expected, not a proof bug.
     /// @param programVKey_ the aggregator guest's program key.
     constructor(IZirenCompactShrinkTerminal terminal_, bytes32 programVKey_) {
         terminal = address(terminal_) == address(0)
@@ -51,6 +54,15 @@ contract ZirenCompactShrinkAttestationVerifier is IAttestationVerifier {
     /// @param attestation the compact-shrink packet, including the 4-byte
     ///        `VERIFIER_HASH` selector and the Ziren packet that follows it.
     function verify(bytes32 batchDigest, bytes calldata attestation) external view returns (bool) {
+        // Fail closed on a terminal with no code (the pending canonical address,
+        // or address(0)). solc 0.8.37 does emit an EXTCODESIZE check for a
+        // high-level external call — including at a `try` site, where it reverts
+        // *outside* the catch — but that is a compiler implementation detail we
+        // should not depend on: a low-level call to a codeless address returns
+        // `ok == true`, and a catch would turn that into a wrong answer. Make the
+        // failure explicit.
+        if (address(terminal).code.length == 0) return false;
+
         // The guest commits the 32 raw bytes of the digest; the terminal
         // computes sha256 of the public values it is handed. Call the terminal's
         // own `verifyProof`, so no duplicate digest/selector logic lives here.

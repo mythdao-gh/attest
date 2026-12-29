@@ -243,6 +243,17 @@ contract AttestationHubTest is Test {
         assertFalse(z.verify(batchDigest, hex"aa"), "revert is a rejection");
     }
 
+    /// A terminal with no code (the pending canonical address, or any unset
+    /// pointer) must be a clean rejection, not rely on solc's implicit
+    /// EXTCODESIZE check at the try site.
+    function testZirenAdapterRejectsACodelessTerminal() public {
+        ZirenCompactShrinkAttestationVerifier z =
+            new ZirenCompactShrinkAttestationVerifier(IZirenCompactShrinkTerminal(address(0xC0DE)), bytes32(uint256(1)));
+        // the target has no code
+        assertEq(address(z.terminal()).code.length, 0, "fixture: no code at the terminal");
+        assertFalse(z.verify(keccak256("batch"), hex"aa"), "codeless terminal -> false");
+    }
+
     /// address(0) selects the canonical terminal (the one deployment the link shares).
     function testZirenAdapterDefaultsToCanonicalTerminal() public {
         ZirenCompactShrinkAttestationVerifier z =
